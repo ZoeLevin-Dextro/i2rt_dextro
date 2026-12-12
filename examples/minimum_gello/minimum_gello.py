@@ -1,9 +1,13 @@
 import logging
+import json
+import os
 import queue
+import signal
 import threading
 import time
 from dataclasses import dataclass, field
 from functools import partial, wraps
+from types import FrameType
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import mujoco
@@ -43,10 +47,10 @@ class ClientRobot(Robot):
         self._client = portal.Client(f"{host}:{port}")
 
     def num_dofs(self) -> int:
-        return self._client.num_dofs().result()
+        return self._client.num_dofs().result(timeout=2.0)
 
     def get_joint_pos(self) -> np.ndarray:
-        return self._client.get_joint_pos().result()
+        return self._client.get_joint_pos().result(timeout=2.0)
 
     def command_joint_pos(self, joint_pos: np.ndarray) -> None:
         # .result() is load-bearing, not just error propagation. portal's client wakes its socket
@@ -63,7 +67,7 @@ class ClientRobot(Robot):
         self._client.command_joint_state(joint_state).result()  # see command_joint_pos for why
 
     def get_observations(self) -> Dict[str, np.ndarray]:
-        return self._client.get_observations().result()
+        return self._client.get_observations().result(timeout=2.0)
 
     def close(self) -> None:
         """Tear down the underlying portal client (background loop thread + socket)."""
@@ -162,6 +166,7 @@ def _yam_polling_worker(
     cmd_queue: Any,
     stop_event: Any,
     rate_name: str,
+    recording_shared: Any = None,
 ) -> None:
     """Owns the YAM hardware. Streams joint_pos into ``pos_shared`` at hardware
     rate; if ``cmd_queue`` is provided, drains pending commands onto the YAM.
@@ -176,6 +181,21 @@ def _yam_polling_worker(
         ee_mass=args.ee_mass,
         sim=args.sim,
     )
+    try:
+        _poll_yam(yam, pos_shared, n_dofs_value, cmd_queue, stop_event, rate_name, recording_shared)
+    finally:
+        yam.close()
+
+
+def _poll_yam(
+    yam: Robot,
+    pos_shared: "portal.SharedArray",
+    n_dofs_value: Any,
+    cmd_queue: Any,
+    stop_event: Any,
+    rate_name: str,
+    recording_shared: Any = None,
+) -> None:
     n_dofs_value.value = yam.num_dofs()
     rate = RateRecorder(name=rate_name, report_interval=1.0)
     rate.start()
@@ -192,7 +212,8 @@ def _yam_polling_worker(
                 except queue.Empty:
                     break
             if cmd is not None:
-                yam.command_joint_pos(cmd)
+                if not stop_event.is_set():
+                    yam.command_joint_pos(cmd)
         try:
             pos = yam.get_joint_pos()
             pos_shared.array[: len(pos)] = pos
@@ -203,6 +224,14 @@ def _yam_polling_worker(
                 gripper_pos = yam.get_observations().get("gripper_pos")
                 if gripper_pos is not None:
                     pos_shared.array[len(pos)] = float(gripper_pos[0])
+            if recording_shared is not None and hasattr(yam, "get_recording_observation"):
+                snapshot = yam.get_recording_observation()
+                count = n_dofs_value.value
+                with recording_shared.get_lock():
+                    recording_shared[:count] = snapshot["joint_pos"]
+                    recording_shared[_MAX_DOFS : _MAX_DOFS + count] = snapshot["action"]
+                    recording_shared[-2] = snapshot["timestamp_ns"]
+                    recording_shared[-1] = snapshot["action_valid"]
             rate.track()
         except Exception as e:
             logger.error(f"[{rate_name}] error: {e}")
@@ -221,6 +250,18 @@ def _rpc_polling_worker(
     in ``pos_shared`` so the foreground viewer reads from memory."""
     override_log_level()
     client = ClientRobot(server_port, host=server_host)
+    try:
+        _poll_remote(client, pos_shared, stop_event, rate_name)
+    finally:
+        client.close()
+
+
+def _poll_remote(
+    client: ClientRobot,
+    pos_shared: "portal.SharedArray",
+    stop_event: Any,
+    rate_name: str,
+) -> None:
     rate = RateRecorder(name=rate_name, report_interval=1.0)
     rate.start()
     while not stop_event.is_set():
@@ -257,6 +298,19 @@ def _leader_control_worker(
         ee_mass=args.ee_mass,
         sim=args.sim,
     )
+    try:
+        _control_leader(yam, args, pos_shared, cmd_queue, stop_event)
+    finally:
+        yam.close()
+
+
+def _control_leader(
+    yam: MotorChainRobot,
+    args: "Args",
+    pos_shared: "portal.SharedArray",
+    cmd_queue: Any,
+    stop_event: Any,
+) -> None:
     robot = YAMLeaderRobot(yam)
     robot_current_kp = yam._kp
 
@@ -282,6 +336,8 @@ def _leader_control_worker(
         steps = 100
         dt = duration / steps
         for i in range(steps):
+            if stop_event.is_set():
+                return
             cmd = joint_pos * i / steps + start_pos * (1 - i / steps)
             cmd_queue.put(cmd)
             time.sleep(dt)
@@ -301,10 +357,12 @@ def _leader_control_worker(
                 current_follower_joint_pos = pos_shared.array.copy()
                 robot.command_joint_pos(current_follower_joint_pos[:6])
             synchronized = not synchronized
-            while current_button[0] > 0.5:
+            while current_button[0] > 0.5 and not stop_event.is_set():
                 time.sleep(0.03)
                 current_joint_pos, current_button = robot.get_info()
 
+        if stop_event.is_set():
+            break
         current_follower_joint_pos = pos_shared.array.copy()
 
         if synchronized:
@@ -356,6 +414,7 @@ def _build_follower_server(
     n_dofs_value: Any,
     pos_shared: "portal.SharedArray",
     cmd_queue: Any,
+    recording_shared: Any = None,
 ) -> portal.Server:
     """Build the portal.Server that exposes the follower YAM over RPC. Returned
     unstarted; caller does ``server.start()`` to block."""
@@ -385,6 +444,20 @@ def _build_follower_server(
     def _get_obs() -> Dict[str, np.ndarray]:
         return {"joint_pos": _get_pos()}
 
+    def _get_recording_obs() -> Dict[str, Any]:
+        if recording_shared is None:
+            raise RuntimeError("Recording snapshot is unavailable")
+        with recording_shared.get_lock():
+            if recording_shared[-2] <= 0:
+                raise RuntimeError("Recording snapshot is not ready; real follower owner required")
+            count = n_dofs_value.value
+            return {
+                "joint_pos": np.array(recording_shared[:count]),
+                "action": np.array(recording_shared[_MAX_DOFS : _MAX_DOFS + count]),
+                "timestamp_ns": int(recording_shared[-2]),
+                "action_valid": bool(recording_shared[-1]),
+            }
+
     server = portal.Server(server_port)
     logger.info(f"Robot Server Binding to {server_port}")
     server.bind("num_dofs", _tracked(lambda: n_dofs_value.value))
@@ -392,6 +465,7 @@ def _build_follower_server(
     server.bind("command_joint_pos", _tracked(_cmd_pos))
     server.bind("command_joint_state", _tracked(_cmd_state))
     server.bind("get_observations", _tracked(_get_obs))
+    server.bind("get_recording_observation", _tracked(_get_recording_obs))
     return server
 
 
@@ -406,6 +480,9 @@ def _run_leader_io_loop(
     control worker onto the follower over RPC, and pull the follower's latest
     joint_pos into ``pos_shared`` so the worker can read it for bilateral
     feedback."""
+    telemetry_fd = os.environ.get("YAM_LEADER_TELEMETRY_FD")
+    telemetry_fd = int(telemetry_fd) if telemetry_fd is not None else None
+    last_telemetry_ns = 0
     while not stop_event.is_set():
         # Drain to the newest command and drop any stale backlog: the control worker can enqueue
         # faster than each blocking RPC round-trip drains, so replaying every queued command would
@@ -419,6 +496,18 @@ def _run_leader_io_loop(
         try:
             if cmd is not None:
                 client_robot.command_joint_pos(cmd)
+                now = time.monotonic_ns()
+                if telemetry_fd is not None and now - last_telemetry_ns >= 100_000_000:
+                    try:
+                        message = json.dumps({"timestamp_ns": now, "positions": cmd.tolist()},
+                                             allow_nan=False).encode() + b"\n"
+                        os.write(telemetry_fd, message)
+                    except BlockingIOError:
+                        pass
+                    except (OSError, ValueError, TypeError, AttributeError) as error:
+                        logger.warning("Leader telemetry unavailable: %s", error)
+                        telemetry_fd = None
+                    last_telemetry_ns = now
             pos = client_robot.get_joint_pos()
             pos_shared.array[: len(pos)] = pos
             io_rate.track()
@@ -499,17 +588,26 @@ def _run_viewer_loop(
 
 
 def cleanup(resources: Resources) -> None:
-    """Tear down everything accumulated into ``resources``. Mirrors
-    xdof/envs/launch.py's ``cleanup``: signal workers to stop, kill their
-    processes, then release shared memory."""
+    """Request cooperative exit before escalating an unresponsive worker."""
     logger.info("exiting")
     if resources.stop_event is not None:
         resources.stop_event.set()
+    deadline = time.monotonic() + 8.0
+    failed = []
     for proc in resources.processes:
-        proc.kill()
+        proc.join(timeout=max(0.0, deadline - time.monotonic()))
+        if proc.running:
+            logger.error("Worker %s did not close cleanly; motor shutdown is unconfirmed", proc.name)
+            failed.append(proc.name)
+            proc.kill()
+        elif proc.exitcode != 0:
+            failed.append(proc.name)
     if resources.pos_shared is not None:
         resources.pos_shared.close()
-    logger.info("Processes terminated.")
+    resources.processes.clear()
+    if failed:
+        raise RuntimeError(f"Unclean worker shutdown: {failed}; verify robot torque state")
+    logger.info("Workers exited cooperatively.")
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +622,15 @@ def run_follower(args: Args) -> None:
         pos_shared=portal.SharedArray(shape=(_MAX_DOFS,), dtype=np.float64),
         stop_event=portal.mp.Event(),
     )
+    try:
+        _serve_follower(args, resources)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup(resources)
+
+
+def _serve_follower(args: Args, resources: Resources) -> None:
     spawn = partial(_spawn_into, resources.processes)
 
     n_dofs_value = portal.mp.Value("i", -1)
@@ -531,6 +638,7 @@ def run_follower(args: Args) -> None:
     # stale commands on overflow (see _build_follower_server). A setpoint stream is latest-wins,
     # not a work queue — bounding it prevents any backlog from accumulating on this hop.
     cmd_queue = portal.mp.Queue(maxsize=1)
+    recording_shared = portal.mp.Array("d", 2 * _MAX_DOFS + 2)
 
     spawn(
         portal.Process(
@@ -541,27 +649,35 @@ def run_follower(args: Args) -> None:
             cmd_queue,
             resources.stop_event,
             "follower yam-hardware",
+            recording_shared,
             name="follower-yam-control",
         )
     )
     n_dofs = _wait_for_dof(n_dofs_value)
     logger.info(f"Follower YAM ready, num_dofs={n_dofs}")
 
-    server = _build_follower_server(args.server_port, n_dofs_value, resources.pos_shared, cmd_queue)
+    server = _build_follower_server(args.server_port, n_dofs_value, resources.pos_shared, cmd_queue, recording_shared)
 
     try:
-        server.start()  # blocks
+        server.start(block=False)
+        while not resources.stop_event.wait(0.1):
+            if any(not proc.running for proc in resources.processes):
+                raise RuntimeError("Follower hardware worker exited")
     except KeyboardInterrupt:
         pass
     except Exception:
         logger.exception("follower mode failed")
         raise
     finally:
-        cleanup(resources)
+        server.close(timeout=2.0)
 
 
 def run_leader(args: Args) -> None:
-    client_robot = ClientRobot(args.server_port, host=args.server_host)
+    with ClientRobot(args.server_port, host=args.server_host) as client_robot:
+        _connect_leader(args, client_robot)
+
+
+def _connect_leader(args: Args, client_robot: ClientRobot) -> None:
     initial_follower_pos = client_robot.get_joint_pos()
     logger.info(f"Initial follower joint pos: {initial_follower_pos}")
 
@@ -569,6 +685,20 @@ def run_leader(args: Args) -> None:
         pos_shared=portal.SharedArray(shape=(len(initial_follower_pos),), dtype=np.float64),
         stop_event=portal.mp.Event(),
     )
+    try:
+        _run_leader(args, client_robot, initial_follower_pos, resources)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup(resources)
+
+
+def _run_leader(
+    args: Args,
+    client_robot: ClientRobot,
+    initial_follower_pos: np.ndarray,
+    resources: Resources,
+) -> None:
     resources.pos_shared.array[:] = initial_follower_pos
     cmd_queue = portal.mp.Queue()
 
@@ -684,6 +814,12 @@ def run_visualizer_remote(args: Args) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _interrupt_for_cleanup(signum: int, frame: Optional[FrameType]) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 def main(args: Args) -> None:
     # Make RateRecorder's INFO output (and our own logging calls) visible.
     override_log_level()
@@ -706,7 +842,19 @@ def main(args: Args) -> None:
     runner = runners.get(args.mode)
     if runner is None:
         raise ValueError(f"Invalid mode: {args.mode}")
-    runner(args)
+    previous = {signum: signal.signal(signum, _interrupt_for_cleanup)
+                for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        ready_fd = os.environ.pop("YAM_PARENT_READY_FD", None)
+        if ready_fd is not None:
+            os.write(int(ready_fd), b"READY")
+            os.close(int(ready_fd))
+        runner(args)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

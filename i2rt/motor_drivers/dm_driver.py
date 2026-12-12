@@ -486,6 +486,9 @@ class DMChainCanInterface(MotorChain):
         self.command_lock = threading.RLock()
 
         self.start_thread_flag = False
+        self._control_thread = None
+        self._close_lock = threading.Lock()
+        self._closed = False
         if start_thread:
             self.start_thread()
 
@@ -780,10 +783,27 @@ class DMChainCanInterface(MotorChain):
             return self.same_bus_device_states
 
     def close(self) -> None:
-        self.running = False
-        if hasattr(self, "_control_thread") and self._control_thread.is_alive():
-            self._control_thread.join(timeout=2.0)
-        self.motor_interface.close()
+        with self._close_lock:
+            if self._closed:
+                return
+            self.running = False
+            if self._control_thread is not None:
+                if self._control_thread is threading.current_thread():
+                    raise RuntimeError("Cannot close CAN from its control thread; motor shutdown is unconfirmed")
+                self._control_thread.join(timeout=2.0)
+                if self._control_thread.is_alive():
+                    raise RuntimeError("CAN control thread did not stop; motor shutdown is unconfirmed")
+            failures = []
+            for motor_id, motor_type in self.motor_list:
+                try:
+                    self.motor_interface.motor_off(motor_id)
+                except Exception:
+                    logger.exception("Failed to disable motor %s (%s)", motor_id, motor_type)
+                    failures.append(motor_id)
+            self.motor_interface.close()
+            self._closed = True
+            if failures:
+                raise RuntimeError(f"Motor disable failed for {failures}; torque-off is unconfirmed")
 
 
 class MultiDMChainCanInterface(MotorChain):

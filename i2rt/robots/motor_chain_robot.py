@@ -527,6 +527,12 @@ class MotorChainRobot(Robot):
             kd=joint_commands.kd,
         )
         self._joint_state = self._motor_state_to_joint_state(motor_state)
+        self._recording_observation = {
+            "joint_pos": self._joint_state.pos.copy(),
+            "action": self.remapper.to_command_joint_pos_space(joint_commands.pos).copy(),
+            "action_valid": bool(np.all(joint_commands.kp > 0)),
+            "timestamp_ns": time.monotonic_ns(),
+        }
 
         with self._mcap_lock:
             if self._mcap_recorder is not None:
@@ -693,6 +699,13 @@ class MotorChainRobot(Robot):
         """
         with self._state_lock:
             return self._joint_state.pos
+
+    def get_recording_observation(self) -> Dict[str, Any]:
+        with self._state_lock:
+            snapshot = getattr(self, "_recording_observation", None)
+            if snapshot is None:
+                raise RuntimeError("Recording observation is not ready")
+            return {key: value.copy() if isinstance(value, np.ndarray) else value for key, value in snapshot.items()}
 
     def _clip_robot_joint_pos_command(self, pos: np.ndarray) -> np.ndarray:
         """Clip the robot joint pos command to the joint limits. Do not clip the gripper pos.

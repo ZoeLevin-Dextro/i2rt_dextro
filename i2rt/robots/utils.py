@@ -329,6 +329,7 @@ def combine_arm_and_gripper_xml(
     gripper_type: "GripperType",
     ee_mass: Optional[float] = None,
     ee_inertia: Optional[np.ndarray] = None,
+    gripper_xml_path: Optional[str] = None,
 ) -> str:
     """Combine arm and gripper XML files into a single XML string.
 
@@ -356,12 +357,16 @@ def combine_arm_and_gripper_xml(
         ee_mass: Optional end-effector mass (kg) to override in gripper's inertial.
         ee_inertia: Optional end-effector inertia array. Expected as a flat array of
             10 elements: [ipos(3), quat(4), diaginertia(3)].
+        gripper_xml_path: Optional model override. Mounting geometry still comes from
+            gripper_type's configuration.
 
     Returns:
         Path to the combined XML file written to /tmp/.
     """
     arm_path = arm_type.get_xml_path()
-    gripper_path = gripper_type.get_xml_path()
+    gripper_path = gripper_xml_path if gripper_xml_path is not None else gripper_type.get_xml_path()
+    if gripper_xml_path is not None and not gripper_path:
+        raise ValueError("Gripper model override path must not be empty")
 
     arm_tree = ET.parse(arm_path)
     arm_root = arm_tree.getroot()
@@ -399,8 +404,13 @@ def combine_arm_and_gripper_xml(
             grip_root = grip_tree.getroot()
             grip_body = grip_root.find(".//body[@name='gripper']")
         except Exception:
+            if gripper_xml_path is not None:
+                raise
             grip_root = None
             grip_body = None
+
+        if gripper_xml_path is not None and grip_body is None:
+            raise ValueError(f"No gripper body in model: {gripper_path}")
 
         # merge assets (avoid duplicates), resolving gripper mesh paths to absolute
         if grip_root is not None:
